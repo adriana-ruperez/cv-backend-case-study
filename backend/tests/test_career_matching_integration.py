@@ -6,16 +6,62 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 import asyncpg
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from server import app
 
+from src.cv._matching._jev.service import JevEmploymentClassifier
 from src.cv.service import CVService
+from src.utils.env import env
 
 ALICE = {"Authorization": "Bearer alice-token"}
 BOB = {"Authorization": "Bearer bob-token"}
 EXAMPLES = Path(__file__).parents[1] / "examples"
 DETAILS = {"annual_salary": 110000, "salary_currency": "EUR", "weekly_hours": 40, "direct_reports": 2}
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not os.environ.get("TEST_DB_URL"), reason="TEST_DB_URL is required")
+def test_enabled_jev_decision_links_imported_employments(monkeypatch: pytest.MonkeyPatch):
+    sample = json.loads((EXAMPLES / "cv-en.json").read_text())
+    varied = json.loads(json.dumps(sample))
+    section = next(section for section in varied["sections"] if section["kind"] == "employment")
+    section["employment"][0]["job_title"] = "Expanded specialist role"
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        payload = json.loads(request.content)
+        first = payload["state"]["first"]
+        second = payload["state"]["second"]
+        same_period = first["start"] == second["start"] and first["end"] == second["end"]
+        values = {
+            "same_employer": 0.99,
+            "same_underlying_role": 0.99,
+            "compatible_period": 0.99 if same_period else 0.01,
+            "distinct_role_or_promotion_evidence": 0.01,
+            "separate_period_or_rehire_evidence": 0.01 if same_period else 0.99,
+        }
+        answers = {key: {"type": "noul", "noul": values[key]} for key in payload["questions"]}
+        return httpx.Response(200, json={"model": "jev-test", "answers": answers})
+
+    monkeypatch.setattr(env, "TYPESAFE_API_KEY", SecretStr("synthetic-key"))
+    monkeypatch.setattr(CVService().identity_service.classifier, "jev_service", JevEmploymentClassifier(httpx.MockTransport(respond)))
+    created: list[str] = []
+    with TestClient(app) as client:
+        try:
+            first = client.post("/cv/import", json=sample, headers=ALICE).json()
+            second = client.post("/cv/import", json=varied, headers=ALICE).json()
+            created.extend((first["id"], second["id"]))
+            links = asyncio.run(linked_ids(created))
+            assert requests
+            assert links[UUID(first["id"])][0] == links[UUID(second["id"])][0]
+            assert links[UUID(first["id"])][1][0] == links[UUID(second["id"])][1][0]
+        finally:
+            for cv_id in reversed(created):
+                client.delete(f"/cv/{cv_id}", headers=ALICE)
 
 
 def employment_ids(cv: dict) -> list[str]:
