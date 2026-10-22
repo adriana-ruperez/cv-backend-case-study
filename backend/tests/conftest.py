@@ -3,6 +3,8 @@ from urllib.parse import urlparse
 
 # These tests do not call OpenAI; a placeholder satisfies startup configuration.
 os.environ["OPENAI_API_KEY"] = "test-key"
+os.environ["CAREER_MATCHING_MODEL"] = ""
+os.environ["CAREER_MATCHING_FALLBACK_MODEL"] = ""
 
 test_db_url = os.environ.get("TEST_DB_URL")
 if test_db_url:

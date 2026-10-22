@@ -13,5 +13,8 @@ class Settings(BaseSettings):
 
     OPENAI_API_KEY: SecretStr = Field(default=..., min_length=1)
 
+    CAREER_MATCHING_MODEL: str = "gpt-5.6-luna"
+    CAREER_MATCHING_FALLBACK_MODEL: str = "gpt-5.4-mini"
+
 
 env = Settings()

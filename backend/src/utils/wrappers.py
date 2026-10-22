@@ -33,6 +33,8 @@ def retry_with_exponential_backoff_async(
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
             num_retries = 0
             delay = initial_delay
+            requested_retries = kwargs.get("service_max_retries", max_retries)
+            call_max_retries = requested_retries if isinstance(requested_retries, int) else max_retries
 
             while True:
                 try:
@@ -43,8 +45,10 @@ def retry_with_exponential_backoff_async(
                     if log_on_retry:
                         log_on_retry.info(f"Retrying ({num_retries}) {func.__name__} due to error {e.__class__.__name__}: {e}")
 
-                    if num_retries > max_retries:
-                        raise RetryExhaustedError(max_retries=max_retries, last_error=e) from e
+                    if num_retries > call_max_retries:
+                        if call_max_retries == 0:
+                            raise
+                        raise RetryExhaustedError(max_retries=call_max_retries, last_error=e) from e
 
                     delay *= exponential_base * (1 + (random.random() if jitter else 0))
                     delay = min(delay, max_delay + (random.random() if jitter else 0))

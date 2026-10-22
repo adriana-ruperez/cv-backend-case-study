@@ -7,10 +7,11 @@ from fastapi import HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlmodel import col, select
 
-from src.career_details.models import PersonModel, SharedEmploymentModel
 from src.career_details.service import CareerDetailsService
 from src.cv._conversion.service import CVDatabaseConversionService
 from src.cv._extraction.service import CVExtractionService
+from src.cv._matching.service import CareerIdentityService
+from src.cv._matching.views import CareerMatchPlan, CareerMatchResult
 from src.cv._sync.service import CVDatabaseSyncService
 from src.cv.models.cv import CVModel
 from src.cv.models.cv_section import CVSectionModel, CVSectionType
@@ -35,6 +36,7 @@ class CVService:
         self.conversion_service = CVDatabaseConversionService()
         self.sync_service = CVDatabaseSyncService()
         self.career_details_service = CareerDetailsService()
+        self.identity_service = CareerIdentityService()
 
     async def create_cv_from_upload(self, file: UploadFile, user_id: str) -> FullCVContent:
         """Extract a PDF and persist the CV only after successful validation."""
@@ -156,12 +158,24 @@ class CVService:
     @with_database_session
     async def update_cv(self, session: AsyncSession, cv_id: UUID, request: CVUpdateRequest, user_id: str) -> FullCVContent | None:
         """Update an existing CV with authorization check."""
-        existing_cv_model = await self._lock_full_cv_model(session, cv_id, user_id)
+        existing_cv_model = await self._get_full_cv_model(cv_id, user_id, session)
         if not existing_cv_model:
             return None
 
         cv_data = self._convert_update_request_to_cv_data(request, existing_cv_model)
+        proposed = self.conversion_service.convert_cv_data_to_model(cv_data, user_id)
+        plan = None
+        original_person_id = existing_cv_model.person_id
+        if self.identity_service.identity_fields_changed(existing_cv_model, proposed):
+            plan = await self.identity_service.plan(session, proposed, existing_cv_model)
+            if not await self.identity_service.lock_account(session, user_id, plan):
+                plan = CareerMatchPlan(uuid4(), set(), {}, set(), {})
+        existing_cv_model = await self._lock_full_cv_model(session, cv_id, user_id)
+        if existing_cv_model is None:
+            return None
         updated_cv_model = await self.sync_service.sync_to_database(session, cv_data)
+        if plan is not None:
+            await self.identity_service.apply_existing(session, updated_cv_model, original_person_id, plan)
         await session.commit()
         final_cv_data = self.conversion_service.convert_model_to_cv_data(updated_cv_model)
         return await self.conversion_service.convert_cv_data_for_api(final_cv_data)
@@ -511,15 +525,20 @@ class CVService:
 
     @with_database_session
     async def _persist_new_cv(self, session: AsyncSession, model: CVModel):
-        model.person_id = model.id
-        session.add(PersonModel(id=model.person_id, user_id=model.user_id))
-        for section in model.sections:
-            if section.type == CVSectionType.employment:
-                for item in section.items:
-                    assert item.shared_employment_id is not None
-                    session.add(SharedEmploymentModel(id=item.shared_employment_id, person_id=model.person_id))
-        session.add(model)
+        plan = await self.identity_service.plan(session, model)
+        await self.identity_service.apply_new(session, model, plan)
         await session.commit()
+
+    async def reconcile_account(self, user_id: str) -> CareerMatchResult:
+        cvs = await self.db_service.get_all_in(select(CVModel).where(CVModel.user_id == user_id).order_by(col(CVModel.id)))
+        summary = CareerMatchResult()
+        for cv in cvs:
+            result = await self.identity_service.reconcile_one(cv.id, user_id)
+            summary.people_joined += result.people_joined
+            summary.employments_joined += result.employments_joined
+            summary.ambiguous += result.ambiguous
+            summary.detail_conflicts += result.detail_conflicts
+        return summary
 
     async def _lock_full_cv_model(self, session: AsyncSession, cv_id: UUID, user_id: str) -> CVModel | None:
         owned = await self.db_service.get_first_in(
