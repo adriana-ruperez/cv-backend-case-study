@@ -36,6 +36,14 @@ class EmploymentVerdict(BaseModel):
     promotion_or_rehire: bool
 
 
+class IndexedEmploymentVerdict(EmploymentVerdict):
+    candidate_index: int
+
+
+class EmploymentVerdictBatch(BaseModel):
+    verdicts: list[IndexedEmploymentVerdict]
+
+
 @dataclass
 class CareerMatchPlan:
     person_id: UUID
