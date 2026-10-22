@@ -1,7 +1,7 @@
 import hashlib
 import json
 import logging
-from typing import Literal, TypeVar, assert_never
+from typing import Literal, TypeVar
 
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError, RateLimitError
 from openai.types.responses import ResponseInputParam, ResponseInputTextParam
@@ -10,7 +10,6 @@ from openai.types.shared.reasoning_effort import ReasoningEffort
 from pydantic import BaseModel
 
 from src.llm.views.cache import CachePolicy, PromptCacheArgs
-from src.llm.views.llm_models import LanguageModel, OpenAIModel, is_openai_model
 from src.llm.views.prompt.template import PromptTemplate, UserPrompt, _TypedPrompt
 from src.llm.views.results import StructuredOutputResponse
 from src.utils.classes import singleton
@@ -34,7 +33,7 @@ class LLMService:
     )
     async def call_with_structured_output(
         self,
-        model: LanguageModel,
+        model: str,
         prompt: _TypedPrompt[OutputSchema],
         temperature: float = 1.0,
         reasoning_effort: Literal["low", "medium", "high"] | None = None,
@@ -44,11 +43,19 @@ class LLMService:
         use_priority_tier: bool = False,  # more expensive but faster (if true)
         max_output_tokens: int = 32_000,
         cache_policy: CachePolicy = "system",
+        timeout: float | None = None,
+        sdk_max_retries: int | None = None,
+        service_max_retries: int = 20,
     ) -> StructuredOutputResponse[OutputSchema]:
         openai_model = self._to_openai_model(model)
         metadata = {**(metadata or {}), "env": env.ENVIRONMENT}
         input_messages, cache_args = self._prepare_prompt(openai_model, prompt, cache_policy)
-        res = await self.openai_client.responses.parse(
+        client = self.openai_client
+        if timeout is not None:
+            client = client.with_options(timeout=timeout)
+        if sdk_max_retries is not None:
+            client = client.with_options(max_retries=sdk_max_retries)
+        res = await client.responses.parse(
             model=openai_model,
             input=input_messages,
             temperature=temperature,
@@ -89,7 +96,7 @@ class LLMService:
     )
     async def follow_up_with_structured_output(
         self,
-        model: LanguageModel,
+        model: str,
         message: str,  # follow-up message
         output_schema: type[OutputSchema],
         previous_response: StructuredOutputResponse[OutputSchema],
@@ -142,7 +149,7 @@ class LLMService:
         )
 
     def _prepare_prompt(
-        self, model: OpenAIModel, prompt: PromptTemplate, cache_policy: CachePolicy
+        self, model: str, prompt: PromptTemplate, cache_policy: CachePolicy
     ) -> tuple[ResponseInputParam, PromptCacheArgs]:
         """Encode the system prompt as persistent conversation state and configure GPT-5.6+ caching."""
         system_prompt = prompt.system_prompt()
@@ -172,7 +179,7 @@ class LLMService:
                     "prompt_cache_options": {"mode": "implicit"},
                 }
 
-    def _supports_explicit_prompt_caching(self, model: OpenAIModel) -> bool:
+    def _supports_explicit_prompt_caching(self, model: str) -> bool:
         """Return whether the model accepts GPT-5.6+ explicit prompt-cache controls."""
         match model:
             case "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna":
@@ -191,7 +198,7 @@ class LLMService:
             ):
                 return False
             case _:
-                assert_never(model)
+                return False
 
     def _prompt_cache_key(self, system_prompt: str, first_user_prompt: UserPrompt | None = None) -> str:
         """Hash the system prompt and first-user text while intentionally excluding file and image content."""
@@ -202,10 +209,7 @@ class LLMService:
             key_parts.extend(item for item in first_user_prompt if isinstance(item, str))
         return hashlib.sha256(json.dumps(key_parts, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 
-    def _to_openai_model(self, model: LanguageModel) -> OpenAIModel:
-        if is_openai_model(model):
-            return model
-
+    def _to_openai_model(self, model: str) -> str:
         match model:
             case "default_writing":
                 return "gpt-5.6-terra"
@@ -220,10 +224,10 @@ class LLMService:
             case "default_best":
                 return "gpt-5.5"
             case _:
-                assert_never(model)
+                return model
 
     def _to_openai_reasoning_effort(
-        self, reasoning_effort: Literal["low", "medium", "high"] | None, model: OpenAIModel
+        self, reasoning_effort: Literal["low", "medium", "high"] | None, model: str
     ) -> ReasoningEffort | None:
         """None input selects model-specific default (none/minimal/omit), None output means omit the parameter entirely."""
         match reasoning_effort:

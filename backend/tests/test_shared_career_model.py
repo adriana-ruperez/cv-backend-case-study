@@ -94,7 +94,7 @@ def test_shared_details_through_api():
             independent = client.post("/cv/import", json=sample, headers=ALICE).json()
             created.append((independent["id"], ALICE))
             independent_item = employment_ids(independent)[0]
-            assert client.get(f"/career-details/{independent_item}", headers=ALICE).json() is None
+            assert client.get(f"/career-details/{independent_item}", headers=ALICE).json() == DETAILS
 
             other_account = client.post("/cv/import", json=sample, headers=BOB).json()
             created.append((other_account["id"], BOB))
@@ -112,6 +112,8 @@ def test_shared_details_through_api():
             assert client.get(f"/career-details/{duplicate_item}", headers=ALICE).json() is None
             assert client.put(f"/career-details/{duplicate_item}", json=DETAILS, headers=ALICE).status_code == 200
             assert client.delete(f"/cv/{duplicate['id']}", headers=ALICE).status_code == 204
+            assert client.get(f"/career-details/{independent_item}", headers=ALICE).json() == DETAILS
+            assert client.delete(f"/cv/{independent['id']}", headers=ALICE).status_code == 204
 
             async def check_last_link_cleanup():
                 url = local_test_url("TEST_DB_URL")
