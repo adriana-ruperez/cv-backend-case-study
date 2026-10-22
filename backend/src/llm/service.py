@@ -13,7 +13,7 @@ from src.llm.views.cache import CachePolicy, PromptCacheArgs
 from src.llm.views.prompt.template import PromptTemplate, UserPrompt, _TypedPrompt
 from src.llm.views.results import StructuredOutputResponse
 from src.utils.classes import singleton
-from src.utils.env import env
+from src.utils.settings import env
 from src.utils.wrappers import retry_with_exponential_backoff_async
 
 OutputSchema = TypeVar("OutputSchema", bound=BaseModel)

@@ -14,7 +14,7 @@ from server import app
 
 from src.cv._matching._jev.service import JevEmploymentClassifier
 from src.cv.service import CVService
-from src.utils.env import env
+from src.utils.settings import env
 
 ALICE = {"Authorization": "Bearer alice-token"}
 BOB = {"Authorization": "Bearer bob-token"}
@@ -100,10 +100,13 @@ async def linked_ids(cv_ids: list[str]) -> dict[UUID, tuple[UUID, list[UUID]]]:
 @pytest.mark.integration
 @pytest.mark.skipif(not os.environ.get("TEST_DB_URL"), reason="TEST_DB_URL is required")
 def test_four_cvs_reconcile_and_propagate(monkeypatch: pytest.MonkeyPatch):
-    async def semantic_verdict(first, second):
-        return "same" if (first.start_year, first.end_year) == (second.start_year, second.end_year) else "different"
+    async def semantic_verdict(first, aliases):
+        return [
+            "same" if (first.start_year, first.end_year) == (second.start_year, second.end_year) else "different"
+            for second in aliases
+        ]
 
-    monkeypatch.setattr(CVService().identity_service.classifier, "classify", semantic_verdict)
+    monkeypatch.setattr(CVService().identity_service.classifier, "classify_group", semantic_verdict)
     created: list[tuple[str, dict[str, str]]] = []
     with TestClient(app) as client:
         try:
@@ -175,10 +178,13 @@ def test_reconciliation_keeps_conflicting_details(monkeypatch: pytest.MonkeyPatc
             assert client.put(f"/career-details/{first_item}", json=first_details, headers=ALICE).status_code == 200
             assert client.put(f"/career-details/{second_item}", json=second_details, headers=ALICE).status_code == 200
 
-            async def supported(first, second):
-                return "same" if (first.start_year, first.end_year) == (second.start_year, second.end_year) else "different"
+            async def supported(first, aliases):
+                return [
+                    "same" if (first.start_year, first.end_year) == (second.start_year, second.end_year) else "different"
+                    for second in aliases
+                ]
 
-            monkeypatch.setattr(CVService().identity_service.classifier, "classify", supported)
+            monkeypatch.setattr(CVService().identity_service.classifier, "classify_group", supported)
             assert client.portal is not None
             result = client.portal.call(CVService().reconcile_account, "alice")
             assert result.detail_conflicts >= 1

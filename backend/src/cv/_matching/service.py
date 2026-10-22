@@ -19,7 +19,7 @@ from sqlmodel import col, select
 from src.career_details.models import CareerDetailsModel, PersonModel, SharedEmploymentModel
 from src.career_details.service import CareerDetailsService
 from src.cv._matching._jev.service import JevEmploymentClassifier
-from src.cv._matching.prompts import EmploymentMatchingPrompt
+from src.cv._matching.prompts import EmploymentMatchingBatchPrompt, EmploymentMatchingPrompt
 from src.cv._matching.utils import clear_period_separation, exact_employment_match, normalized_text, people_match
 from src.cv._matching.views import CareerMatchPlan, CareerMatchResult, EmploymentEvidence, EmploymentVerdict, PersonEvidence
 from src.cv.models.cv import CVModel
@@ -28,12 +28,14 @@ from src.cv.models.cv_section import CVSectionModel, CVSectionType
 from src.db import selectinload, with_database_session
 from src.db.service import AsyncSession, DatabaseService
 from src.llm.service import LLMService
-from src.utils.env import env
+from src.utils.settings import env
 
 logger = logging.getLogger(__name__)
 
 
 class EmploymentClassifier:
+    MAX_BATCH_ALIASES = 6
+
     def __init__(self):
         self.llm_service = LLMService()
         self.jev_service = JevEmploymentClassifier() if env.CAREER_MATCHING_JEV_ENABLED else None
@@ -57,6 +59,93 @@ class EmploymentClassifier:
                 logger.warning("Combined employment classification timed out")
                 return "uncertain"
         return await self._classify_openai(first, second)
+
+    async def classify_group(
+        self, first: EmploymentEvidence, aliases: list[EmploymentEvidence]
+    ) -> list[Literal["same", "different", "uncertain"]]:
+        if self.jev_service is not None or len(aliases) == 1:
+            return [await self.classify(first, alias) for alias in aliases]
+
+        verdicts: list[Literal["same", "different", "uncertain"]] = ["uncertain"] * len(aliases)
+        pending: list[int] = []
+        for index, alias in enumerate(aliases):
+            if clear_period_separation(first, alias):
+                verdicts[index] = "different"
+            elif exact_employment_match(first, alias):
+                verdicts[index] = "same"
+            else:
+                pending.append(index)
+
+        for offset in range(0, len(pending), self.MAX_BATCH_ALIASES):
+            chunk = pending[offset:offset + self.MAX_BATCH_ALIASES]
+            resolved = await self._classify_openai_batch(first, [aliases[index] for index in chunk])
+            for index, verdict in zip(chunk, resolved, strict=True):
+                verdicts[index] = verdict
+        return verdicts
+
+    async def _classify_openai_batch(
+        self, first: EmploymentEvidence, aliases: list[EmploymentEvidence]
+    ) -> list[Literal["same", "different", "uncertain"]]:
+        verdicts: list[Literal["same", "different", "uncertain"]] = ["uncertain"] * len(aliases)
+        pending = list(range(len(aliases)))
+        models = (env.CAREER_MATCHING_MODEL.strip(), env.CAREER_MATCHING_FALLBACK_MODEL.strip())
+        try:
+            async with asyncio.timeout(20):
+                for model in models:
+                    if not model or not pending:
+                        continue
+                    try:
+                        result = await self.llm_service.call_with_structured_output(
+                            model=model,
+                            prompt=EmploymentMatchingBatchPrompt(
+                                self._bounded(first), [self._bounded(aliases[index]) for index in pending]
+                            ),
+                            max_output_tokens=256 * len(pending),
+                            reasoning_effort=None,
+                            timeout=20,
+                            sdk_max_retries=0,
+                            service_max_retries=0,
+                            metadata={"prompt": "career_employment_matching"},
+                        )
+                        answers = result.data.verdicts
+                        indexes = sorted(answer.candidate_index for answer in answers)
+                        if len(answers) != len(pending) or indexes != list(range(len(pending))):
+                            logger.warning("Employment classification returned an unusable batch")
+                            continue
+                        unresolved: list[int] = []
+                        for answer in answers:
+                            index = pending[answer.candidate_index]
+                            verdict = self._usable_verdict(answer)
+                            if verdict is None:
+                                unresolved.append(index)
+                            else:
+                                verdicts[index] = verdict
+                        pending = unresolved
+                    except AuthenticationError:
+                        logger.warning("Employment classification authentication failed")
+                        break
+                    except RateLimitError as error:
+                        if self._billing_error(error):
+                            logger.warning("Employment classification billing limit reached")
+                            break
+                        logger.warning("Employment classification rate limited")
+                    except (APIConnectionError, APITimeoutError, NotFoundError, PermissionDeniedError):
+                        logger.warning("Employment classification model or connection unavailable")
+                    except BadRequestError as error:
+                        if not self._unsupported_structured_output(error):
+                            logger.warning("Employment classification request was rejected")
+                            break
+                        logger.warning("Employment classification structured output unavailable")
+                    except APIStatusError as error:
+                        if error.status_code < 500:
+                            logger.warning("Employment classification request failed")
+                            break
+                        logger.warning("Employment classification server unavailable")
+                    except Exception:
+                        logger.warning("Employment classification returned unusable output")
+        except TimeoutError:
+            logger.warning("Employment classification timed out")
+        return verdicts
 
     async def _classify_openai(
         self, first: EmploymentEvidence, second: EmploymentEvidence
@@ -237,11 +326,11 @@ class CareerIdentityService:
             if len(candidates) > 5:
                 continue
             supported: list[UUID] = []
-            current_alias_verdicts: list[str] = []
+            current_alias_verdicts: list[Literal["same", "different", "uncertain"]] = []
             for shared_id, aliases in candidates.items():
                 if any(clear_period_separation(evidence, alias) for alias in aliases):
                     continue
-                verdicts = [await self.classifier.classify(evidence, alias) for alias in aliases]
+                verdicts = await self.classifier.classify_group(evidence, aliases)
                 if shared_id == previous_links.get(item.id):
                     current_alias_verdicts = verdicts
                 if "same" in verdicts and "different" not in verdicts:

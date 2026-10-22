@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from src.cv._matching._jev.service import JevEmploymentClassifier
 from src.cv._matching.service import EmploymentClassifier
 from src.cv._matching.views import EmploymentEvidence
-from src.utils.env import Settings, env
+from src.utils.settings import Settings, env
 
 
 def employment(title: str = "Engineer") -> EmploymentEvidence:

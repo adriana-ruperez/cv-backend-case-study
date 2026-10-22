@@ -6,7 +6,7 @@ from sqlmodel import SQLModel
 from sqlmodel.sql.expression import Select, SelectOfScalar
 
 from src.utils.classes import singleton
-from src.utils.env import env
+from src.utils.settings import env
 
 T = TypeVar("T", bound=SQLModel)
 
