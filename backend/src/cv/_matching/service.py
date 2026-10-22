@@ -18,6 +18,7 @@ from sqlmodel import col, select
 
 from src.career_details.models import CareerDetailsModel, PersonModel, SharedEmploymentModel
 from src.career_details.service import CareerDetailsService
+from src.cv._matching._jev.service import JevEmploymentClassifier
 from src.cv._matching.prompts import EmploymentMatchingPrompt
 from src.cv._matching.utils import clear_period_separation, exact_employment_match, normalized_text, people_match
 from src.cv._matching.views import CareerMatchPlan, CareerMatchResult, EmploymentEvidence, EmploymentVerdict, PersonEvidence
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 class EmploymentClassifier:
     def __init__(self):
         self.llm_service = LLMService()
+        self.jev_service = JevEmploymentClassifier() if env.CAREER_MATCHING_JEV_ENABLED else None
 
     async def classify(self, first: EmploymentEvidence, second: EmploymentEvidence) -> Literal["same", "different", "uncertain"]:
         if clear_period_separation(first, second):
@@ -44,6 +46,21 @@ class EmploymentClassifier:
 
         first = self._bounded(first)
         second = self._bounded(second)
+        if self.jev_service is not None:
+            try:
+                async with asyncio.timeout(22):
+                    verdict = await self.jev_service.classify(first, second)
+                    if verdict != "uncertain":
+                        return verdict
+                    return await self._classify_openai(first, second)
+            except TimeoutError:
+                logger.warning("Combined employment classification timed out")
+                return "uncertain"
+        return await self._classify_openai(first, second)
+
+    async def _classify_openai(
+        self, first: EmploymentEvidence, second: EmploymentEvidence
+    ) -> Literal["same", "different", "uncertain"]:
         models = (env.CAREER_MATCHING_MODEL.strip(), env.CAREER_MATCHING_FALLBACK_MODEL.strip())
         if not any(models):
             return "uncertain"
