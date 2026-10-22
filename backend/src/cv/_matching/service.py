@@ -28,7 +28,7 @@ from src.cv.models.cv_section import CVSectionModel, CVSectionType
 from src.db import selectinload, with_database_session
 from src.db.service import AsyncSession, DatabaseService
 from src.llm.service import LLMService
-from src.utils.env import env
+from src.utils.settings import env
 
 logger = logging.getLogger(__name__)
 

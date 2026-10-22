@@ -6,7 +6,7 @@ from typing import Literal
 import httpx
 
 from src.cv._matching.views import EmploymentEvidence
-from src.utils.env import env
+from src.utils.settings import env
 
 logger = logging.getLogger(__name__)
 

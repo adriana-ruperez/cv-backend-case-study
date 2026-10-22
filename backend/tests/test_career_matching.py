@@ -12,7 +12,7 @@ from src.cv._matching.service import EmploymentClassifier
 from src.cv._matching.utils import clear_period_separation, exact_employment_match, names_compatible, people_match
 from src.cv._matching.views import EmploymentEvidence, EmploymentVerdict, PersonEvidence
 from src.llm.service import LLMService
-from src.utils.env import env
+from src.utils.settings import env
 
 
 def person(

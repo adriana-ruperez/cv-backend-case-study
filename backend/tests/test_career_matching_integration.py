@@ -14,7 +14,7 @@ from server import app
 
 from src.cv._matching._jev.service import JevEmploymentClassifier
 from src.cv.service import CVService
-from src.utils.env import env
+from src.utils.settings import env
 
 ALICE = {"Authorization": "Bearer alice-token"}
 BOB = {"Authorization": "Bearer bob-token"}
