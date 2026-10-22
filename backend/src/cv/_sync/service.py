@@ -2,14 +2,15 @@ from uuid import UUID
 
 from sqlmodel import select
 
+from src.career_details.models import SharedEmploymentModel
+from src.career_details.service import CareerDetailsService
 from src.cv._conversion.service import CVDatabaseConversionService
 from src.cv._sync.utils import sync_model_fields
 from src.cv.models.cv import CVModel
-from src.cv.models.cv_section import CVSectionModel
+from src.cv.models.cv_section import CVSectionModel, CVSectionType
 from src.cv.views.cv_data import CVData
 from src.db import selectinload
 from src.db.service import AsyncSession, DatabaseService
-from src.db.utils.wrapper import with_database_session
 from src.utils.classes import singleton
 from src.utils.utils import dedup_identifiable_sorted_items
 
@@ -19,11 +20,17 @@ class CVDatabaseSyncService:
     def __init__(self):
         self.db_service = DatabaseService()
         self.conversion_service = CVDatabaseConversionService()
+        self.career_details_service = CareerDetailsService()
 
-    @with_database_session
     async def sync_to_database(self, session: AsyncSession, cv_data: CVData) -> CVModel:
         """Sync CV data to the database and return the updated CV model."""
         cv_model = await self._get_full_cv_model(cv_data.id, session)
+        old_shared_ids = {
+            item.shared_employment_id
+            for section in cv_model.sections
+            for item in section.items
+            if item.shared_employment_id is not None
+        }
         new_cv_model = self.conversion_service.convert_cv_data_to_model(cv_data, cv_model.user_id)
 
         # Sync all non-relationship fields from new model to existing model
@@ -115,7 +122,23 @@ class CVDatabaseSyncService:
                 section.items = sorted(dedup_identifiable_sorted_items(section.items), key=lambda item: item.position)
                 section.attributes = sorted(dedup_identifiable_sorted_items(section.attributes), key=lambda attribute: attribute.position)
 
-        await session.commit()
+        for section in cv_model.sections:
+            for item in section.items:
+                if section.type == CVSectionType.employment and item.shared_employment_id is None:
+                    item.shared_employment_id = item.id
+                elif section.type != CVSectionType.employment:
+                    item.shared_employment_id = None
+
+        new_shared_ids = {
+            item.shared_employment_id
+            for section in cv_model.sections
+            for item in section.items
+            if item.shared_employment_id is not None
+        }
+        for shared_id in sorted(new_shared_ids - old_shared_ids):
+            session.add(SharedEmploymentModel(id=shared_id, person_id=cv_model.person_id))
+        await session.flush()
+        await self.career_details_service.cleanup_orphan_employments(session, old_shared_ids - new_shared_ids)
 
         return cv_model
 

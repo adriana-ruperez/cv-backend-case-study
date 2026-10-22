@@ -3,7 +3,7 @@ import uuid
 from datetime import date, datetime
 from typing import TYPE_CHECKING, ClassVar
 
-from sqlalchemy import CheckConstraint
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint
 from sqlalchemy.orm import Mapped
 from sqlmodel import Field, Relationship, SQLModel
 
@@ -118,16 +118,20 @@ class TextAlignment(str, enum.Enum):
 
 
 class CVModel(SQLModel, table=True):
+    """One account-owned CV document associated with one person identity."""
+
     __tablename__: ClassVar[str] = "cvs"
     __table_args__: ClassVar[tuple] = (
         CheckConstraint(
             "target_country_code ~ '^[A-Z]{2}$'",
             name="check_cvs_target_country_code_uppercase",
         ),
+        ForeignKeyConstraint(["person_id", "user_id"], ["people.id", "people.user_id"], name="fk_cvs_person_account"),
     )
 
     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
     user_id: str = Field(..., index=True)
+    person_id: uuid.UUID = Field(index=True)
 
     # CV metadata
     cv_name: str | None = Field(default=None, description="User-defined name for the CV")
