@@ -7,11 +7,13 @@ from fastapi import HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlmodel import col, select
 
+from src.career_details.models import PersonModel, SharedEmploymentModel
+from src.career_details.service import CareerDetailsService
 from src.cv._conversion.service import CVDatabaseConversionService
 from src.cv._extraction.service import CVExtractionService
 from src.cv._sync.service import CVDatabaseSyncService
 from src.cv.models.cv import CVModel
-from src.cv.models.cv_section import CVSectionModel
+from src.cv.models.cv_section import CVSectionModel, CVSectionType
 from src.cv.views.cv_data import CVData
 from src.cv.views.request import CVUpdateRequest
 from src.cv.views.response import CVListItemResponse, CVTargetCountryResponse, FullCVContent
@@ -32,6 +34,7 @@ class CVService:
         self.extraction_service = CVExtractionService()
         self.conversion_service = CVDatabaseConversionService()
         self.sync_service = CVDatabaseSyncService()
+        self.career_details_service = CareerDetailsService()
 
     async def create_cv_from_upload(self, file: UploadFile, user_id: str) -> FullCVContent:
         """Extract a PDF and persist the CV only after successful validation."""
@@ -54,7 +57,7 @@ class CVService:
             raise HTTPException(status_code=502, detail="CV extraction failed. Please try again.") from error
 
         cv_model = self.conversion_service.convert_cv_data_to_model(cv_data, user_id=user_id)
-        await self.db_service.add(cv_model)
+        await self._persist_new_cv(cv_model)
         return await self.conversion_service.convert_cv_data_for_api(cv_data)
 
     async def create_empty_cv(self, user_id: str, language: SupportedLanguage) -> FullCVContent:
@@ -95,7 +98,7 @@ class CVService:
         )
 
         cv_model = self.conversion_service.convert_cv_data_to_model(cv_data, user_id=user_id)
-        await self.db_service.add(cv_model)
+        await self._persist_new_cv(cv_model)
 
         return await self.conversion_service.convert_cv_data_for_api(cv_data)
 
@@ -150,20 +153,16 @@ class CVService:
             return None
         return CVTargetCountryResponse(target_country_code=cv_model.target_country_code)
 
-    async def update_cv(self, cv_id: UUID, request: CVUpdateRequest, user_id: str) -> FullCVContent | None:
+    @with_database_session
+    async def update_cv(self, session: AsyncSession, cv_id: UUID, request: CVUpdateRequest, user_id: str) -> FullCVContent | None:
         """Update an existing CV with authorization check."""
-        # Fetch the existing CV and verify ownership
-        existing_cv_model = await self._get_full_cv_model(cv_id, user_id)
+        existing_cv_model = await self._lock_full_cv_model(session, cv_id, user_id)
         if not existing_cv_model:
             return None
 
-        # Convert request to CVData
         cv_data = self._convert_update_request_to_cv_data(request, existing_cv_model)
-
-        # Delegate the synchronization to the sync service
-        updated_cv_model = await self.sync_service.sync_to_database(cv_data)
-
-        # Convert back for API response
+        updated_cv_model = await self.sync_service.sync_to_database(session, cv_data)
+        await session.commit()
         final_cv_data = self.conversion_service.convert_model_to_cv_data(updated_cv_model)
         return await self.conversion_service.convert_cv_data_for_api(final_cv_data)
 
@@ -465,24 +464,67 @@ class CVService:
         """Import structured CV data as an independent CV with fresh IDs."""
         imported = self._clone_cv_data_with_new_ids(cv_data)
         model = self.conversion_service.convert_cv_data_to_model(imported, user_id)
-        await self.db_service.add(model)
+        await self._persist_new_cv(model)
         return await self.conversion_service.convert_cv_data_for_api(imported)
 
-    async def duplicate_cv(self, cv_id: UUID, user_id: str) -> FullCVContent | None:
-        source = await self.get_cv_data_by_id(cv_id, user_id)
-        if source is None:
+    @with_database_session
+    async def duplicate_cv(self, session: AsyncSession, cv_id: UUID, user_id: str) -> FullCVContent | None:
+        source_model = await self._lock_full_cv_model(session, cv_id, user_id)
+        if source_model is None:
             return None
+        source = self.conversion_service.convert_model_to_cv_data(source_model)
         copied = self._clone_cv_data_with_new_ids(source)
         model = self.conversion_service.convert_cv_data_to_model(copied, user_id)
         model.parent_cv_id = source.id
-        await self.db_service.add(model)
+        model.person_id = source_model.person_id
+        source_sections = [section for section in source_model.sections if section.type == CVSectionType.employment]
+        copied_sections = [section for section in model.sections if section.type == CVSectionType.employment]
+        for original_section, copied_section in zip(source_sections, copied_sections, strict=True):
+            for original_item, copied_item in zip(original_section.items, copied_section.items, strict=True):
+                copied_item.shared_employment_id = original_item.shared_employment_id
+        shared_ids = {
+            item.shared_employment_id
+            for section in copied_sections
+            for item in section.items
+            if item.shared_employment_id is not None
+        }
+        await self.career_details_service.lock_shared_employments(session, shared_ids, model.person_id)
+        session.add(model)
+        await session.commit()
         return await self.conversion_service.convert_cv_data_for_api(copied)
 
     @with_database_session
     async def delete_cv(self, session: AsyncSession, cv_id: UUID, user_id: str) -> bool:
-        model = await self._get_full_cv_model(cv_id, user_id, session)
+        model = await self._lock_full_cv_model(session, cv_id, user_id)
         if model is None:
             return False
+        person_id = model.person_id
+        shared_ids = {
+            item.shared_employment_id for section in model.sections for item in section.items if item.shared_employment_id is not None
+        }
         await session.delete(model)
+        await session.flush()
+        await self.career_details_service.cleanup_orphan_employments(session, shared_ids)
+        await self.career_details_service.cleanup_orphan_person(session, person_id)
         await session.commit()
         return True
+
+    @with_database_session
+    async def _persist_new_cv(self, session: AsyncSession, model: CVModel):
+        model.person_id = model.id
+        session.add(PersonModel(id=model.person_id, user_id=model.user_id))
+        for section in model.sections:
+            if section.type == CVSectionType.employment:
+                for item in section.items:
+                    assert item.shared_employment_id is not None
+                    session.add(SharedEmploymentModel(id=item.shared_employment_id, person_id=model.person_id))
+        session.add(model)
+        await session.commit()
+
+    async def _lock_full_cv_model(self, session: AsyncSession, cv_id: UUID, user_id: str) -> CVModel | None:
+        owned = await self.db_service.get_first_in(
+            select(CVModel).where(CVModel.id == cv_id, CVModel.user_id == user_id).with_for_update(of=CVModel), session
+        )
+        if owned is None:
+            return None
+        return await self._get_full_cv_model(cv_id, user_id, session)

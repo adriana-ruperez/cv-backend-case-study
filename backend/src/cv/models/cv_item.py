@@ -13,6 +13,8 @@ if TYPE_CHECKING:  # pragma: no cover - for type checking only, avoids import cy
 
 
 class CVItemModel(SQLModel, table=True):
+    """One section entry; employment entries may reference a shared employment."""
+
     __tablename__: ClassVar[str] = "cv_items"
     __table_args__ = (
         # Ensure unique position per section (deferrable to allow position swapping)
@@ -23,6 +25,7 @@ class CVItemModel(SQLModel, table=True):
 
     # Relationships
     section_id: uuid.UUID = Field(foreign_key="cv_sections.id", ondelete="CASCADE", index=True)
+    shared_employment_id: uuid.UUID | None = Field(default=None, foreign_key="shared_employments.id", index=True)
     section: Mapped["CVSectionModel"] = Relationship(back_populates="items")
 
     # Order position of this item in the section

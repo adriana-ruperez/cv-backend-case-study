@@ -24,6 +24,7 @@ class CVDatabaseConversionService:
         cv_model = CVModel(
             id=cv_data.id,
             user_id=user_id,
+            person_id=cv_data.id,
             cv_name=cv_data.cv_name,
             cv_language=CVLanguage.from_language_code(cv_data.cv_language),
             target_country_code=cv_data.target_country_code,
@@ -290,6 +291,7 @@ class CVDatabaseConversionService:
         return CVItemModel(
             id=item.id,
             section_id=section.id,
+            shared_employment_id=item.id,
             title=item.job_title,
             organization=item.employer,
             city=item.city,
